@@ -25,6 +25,8 @@ This file records verified features, fixes, and notable changes to Dayglass.
   characters, or overwrites a newer note with old text; unsent local changes
   now win over Notion's older copy, and one refused change no longer blocks
   the rest.
+- Deleting an old copy of a task that was moved to another day in Notion no
+  longer marks the moved page as Dropped.
 - The window refreshes after a background sync.
 - Unsaved notes are written on logout or Ctrl+C, a second window no longer
   overwrites the scratchpad, and an unusable wallpaper no longer stops start-up.

@@ -1335,6 +1335,7 @@ class MainWindow(QWidget):
                         task_id,
                         notion_id,
                         self._task_repository,
+                        task["task_date"],
                     )
             else:
                 self._task_repository.remove_sync_actions_for_task(task_id)

@@ -64,6 +64,10 @@ Keep backups before replacing an installation. The uninstaller never
 deletes the database. The first migration introducing weekly objectives
 creates new tables and preserves existing task, note, and completion rows.
 
+New databases are readable only by you. An empty `dayglass.sqlite3.sync-lock`
+file beside the database stops two running copies sending the same change
+twice; it needs no backup.
+
 ## Troubleshooting
 
 - Run `dayglass` in a terminal to see Python or Qt startup errors.

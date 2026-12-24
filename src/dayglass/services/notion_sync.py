@@ -484,16 +484,27 @@ class NotionSyncService:
         body = {"properties": {"Status": {"select": {"name": "Dropped"}}}}
         self._api_request("PATCH", f"pages/{notion_id}", body)
 
+    def _was_moved(self, notion_id: str, task_date: str | None) -> bool:
+        """True when Notion now plans this page on another day than the deleted copy."""
+        if not task_date:
+            return False
+        page = self._api_request("GET", f"pages/{notion_id}")
+        planned = ((page.get("properties") or {}).get("Planned") or {}).get("date") or {}
+        start = planned.get("start")
+        return isinstance(start, str) and start[:10] != task_date
+
     def push_delete_async(
         self,
         task_id: int,
         notion_id: str | None,
         task_repo: Any,
+        task_date: str | None = None,
     ) -> None:
         if not notion_id:
             return
         task_repo.queue_sync_action("delete_task", task_id, {
             "notion_id": notion_id,
+            "task_date": task_date,
         })
         self._flush_async(task_repo)
 
@@ -626,6 +637,8 @@ class NotionSyncService:
         elif action_type == "delete_task":
             if payload.get("notion_id"):
                 try:
+                    if self._was_moved(payload["notion_id"], payload.get("task_date")):
+                        return  # deleting the old day's copy must not drop the moved task
                     self.push_delete(payload["notion_id"])
                 except urllib.error.HTTPError as exc:
                     if exc.code != 404:  # already gone is what was asked for

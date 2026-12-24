@@ -9,7 +9,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from dayglass.database.task_repository import TaskRepository
 from dayglass.services.notion_sync import NotionSyncService
@@ -69,6 +69,11 @@ class FakeNotion(NotionSyncService):
             start = int(payload.get("start_cursor") or 0)
             end = start + self.page_size
             return copy.deepcopy({"results": found[start:end], "has_more": end < len(found), "next_cursor": str(end)})
+        if method == "GET":
+            pid = path.split("/")[1]
+            if pid not in self.pages:
+                raise _http_error(404)
+            return copy.deepcopy(self.pages[pid])
         for value in payload["properties"].values():
             for part in value.get("title", []) + value.get("rich_text", []):
                 assert len(part["text"]["content"].encode("utf-16-le")) <= 4000
@@ -436,3 +441,20 @@ def test_a_malformed_token_is_not_written_to_the_queue(repo):
     repo.queue_sync_action("delete_task", 1, {"notion_id": "p1"})
     service.flush_pending_actions(repo, check_online=False)
     assert "ntn_private" not in repo.get_pending_sync_actions()[0]["last_error"]
+
+
+def test_deleting_the_old_copy_of_a_moved_page_keeps_the_page(app, repo, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    notion = FakeNotion()
+    _linked(repo, notion)
+    stays = repo.add_task("stays", DAY, notion_id="p2")
+    notion.add("p2", "stays")
+    window = _window(repo, notion)
+    window._today = DAY
+    notion.pages["p1"]["properties"]["Planned"]["date"]["start"] = "2026-11-12"  # moved in Notion
+    for task in repo.get_tasks_for_date(DAY):
+        window._delete_task(task["id"])
+    _settle()
+    assert notion.live() == ["p1"]  # the unmoved one is still dropped
+    assert repo.get_pending_sync_actions() == [] and repo.get_task_by_id(stays) is None
+    window.close()

@@ -2,8 +2,9 @@
 
 Dayglass is a local desktop planner. The graphical window is built with
 PySide6, and its tasks, notes, and weekly objectives are stored in one
-SQLite database on your computer. It does not send this information to an
-online service.
+SQLite database on your computer. Nothing leaves the
+computer unless you set up Notion; then tasks and task notes are also sent to
+your own Notion workspace.
 
 ## Starting the application
 
