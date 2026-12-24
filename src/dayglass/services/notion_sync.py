@@ -15,11 +15,61 @@ from typing import Any, Callable
 
 log = logging.getLogger("dayglass.notion_sync")
 
+MAX_REPLY_BYTES = 10 * 1024 * 1024
+MAX_QUERY_PAGES = 50
+# Notion limits: 2000 UTF-16 units per rich-text part, 100 parts per property.
+TEXT_PART_UNITS = 2000
+MAX_TEXT_PARTS = 100
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would forward the Authorization header to the redirect target."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _rich_text(text: str) -> list[dict]:
+    """Split text into as many parts as Notion needs, losing nothing below its limit."""
+    parts, start, units = [], 0, 0
+    for i, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > TEXT_PART_UNITS:
+            parts.append(text[start:i])
+            start, units = i, 0
+        units += width
+    parts.append(text[start:])
+    return [{"type": "text", "text": {"content": p}} for p in parts[:MAX_TEXT_PARTS] if p]
+
+
+def _is_truncated_copy(local: str, remote: str, parts: int) -> bool:
+    """True when the remote text is only the start of the local text because it was cut."""
+    cut = (parts == 1 and len(remote) == TEXT_PART_UNITS) or parts >= MAX_TEXT_PARTS
+    return cut and len(local) > len(remote) and local.startswith(remote)
+
+
+def _is_rejected(exc: Exception) -> bool:
+    """True when retrying cannot help this one change (page gone, value refused)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (400, 404)
+    return isinstance(exc, (KeyError, TypeError))
+
 
 def _plain_text(prop_value: list[dict] | None) -> str:
     if not prop_value:
         return ""
-    return "".join(part.get("plain_text", part.get("text", {}).get("content", "")) for part in prop_value)
+    text = "".join(part.get("plain_text", part.get("text", {}).get("content", "")) for part in prop_value)
+    # SQLite refuses lone surrogates, and a NUL makes a title count as empty.
+    return text.replace("\0", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _read_text(path: Path) -> str:
+    """Read an optional settings file; a damaged one must not stop the app."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning(f"Could not read {path}: {type(exc).__name__}")
+        return ""
 
 
 def check_network_connectivity(timeout: float = 1.5) -> bool:
@@ -46,7 +96,7 @@ def load_notion_config() -> dict[str, str]:
     # 1. Check ~/.config/dayglass/notion.env
     config_file = Path.home() / ".config" / "dayglass" / "notion.env"
     if config_file.exists():
-        for line in config_file.read_text(encoding="utf-8").splitlines():
+        for line in _read_text(config_file).splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -63,7 +113,7 @@ def load_notion_config() -> dict[str, str]:
     # 2. Check /home/kingcole/Code/notion-personal-hq/.env
     notion_hq_env = Path.home() / "Code" / "notion-personal-hq" / ".env"
     if not token and notion_hq_env.exists():
-        for line in notion_hq_env.read_text(encoding="utf-8").splitlines():
+        for line in _read_text(notion_hq_env).splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -85,7 +135,7 @@ def load_notion_config() -> dict[str, str]:
             pass
 
     return {
-        "token": token,
+        "token": token.strip(),
         "tasks_data_source_id": tasks_ds,
         "tasks_database_id": tasks_db,
         "notion_version": version,
@@ -120,8 +170,14 @@ class NotionSyncService:
         }
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=10) as resp:
+            body = resp.read(MAX_REPLY_BYTES + 1)
+        if len(body) > MAX_REPLY_BYTES:
+            raise ValueError("Notion reply is too large.")
+        reply = json.loads(body.decode("utf-8"))
+        if not isinstance(reply, dict):
+            raise ValueError("Notion reply is not an object.")
+        return reply
 
     # ------------------------------------------------------------------ PULL
     def pull_tasks_for_date(self, task_date: str, task_repo: Any) -> bool:
@@ -138,65 +194,106 @@ class NotionSyncService:
             }
         }
 
+        path = (
+            f"data_sources/{self.tasks_ds}/query"
+            if self.tasks_ds
+            else f"databases/{self.tasks_db}/query"
+        )
         try:
-            if self.tasks_ds:
-                res = self._api_request("POST", f"data_sources/{self.tasks_ds}/query", filter_body)
-            else:
-                res = self._api_request("POST", f"databases/{self.tasks_db}/query", filter_body)
+            pages = self._query_all(path, filter_body)
         except Exception as exc:
             log.debug(f"Notion pull query failed (offline?): {exc}")
             return False
 
-        pages = res.get("results", [])
         changed = False
+
+        # Local changes that Notion has not received yet must win over its older copy.
+        deleted_pages: set[str] = set()
+        unsent_status: set[int] = set()
+        unsent_notes: set[int] = set()
+        for action in task_repo.get_pending_sync_actions():
+            kind = action["action_type"]
+            if kind == "delete_task":
+                deleted_pages.add(action["payload"].get("notion_id"))
+            if kind in ("set_status", "add_task"):
+                unsent_status.add(action["task_id"])
+            if kind in ("save_notes", "add_task"):
+                unsent_notes.add(action["task_id"])
 
         existing_tasks = task_repo.get_tasks_for_date(task_date)
         by_notion_id = {t["notion_id"]: t for t in existing_tasks if t.get("notion_id")}
-        by_title = {t["title"].strip().lower(): t for t in existing_tasks}
+        unlinked = {t["title"].strip().lower(): t for t in existing_tasks if not t.get("notion_id")}
+        linked_titles = {t["title"].strip().lower() for t in existing_tasks if t.get("notion_id")}
 
         for page in pages:
-            pid = page["id"]
-            props = page.get("properties", {})
-            t_title = _plain_text(props.get("Task", {}).get("title") or []).strip()
-            if not t_title:
-                continue
+            try:
+                pid = page["id"]
+                if not isinstance(pid, str) or pid in deleted_pages:
+                    continue
+                props = page.get("properties", {})
+                t_title = _plain_text(props.get("Task", {}).get("title") or []).strip()
+                if not t_title:
+                    continue
 
-            status = (props.get("Status", {}).get("select") or {}).get("name")
-            is_done = status == "Done"
-            notes = _plain_text(props.get("Notes", {}).get("rich_text") or [])
+                status = (props.get("Status", {}).get("select") or {}).get("name")
+                is_done = status == "Done"
+                parts = props.get("Notes", {}).get("rich_text") or []
+                notes = _plain_text(parts)
 
-            if pid in by_notion_id:
-                local = by_notion_id[pid]
-                local_done = local["completed_at"] is not None
-                if is_done != local_done:
+                local = by_notion_id.get(pid)
+                if local is None:
+                    # The page is planned here now: a copy on another date must
+                    # no longer control it (deleting that copy would drop the page).
+                    task_repo.unlink_notion_id(pid, task_date)
+                    local = unlinked.pop(t_title.lower(), None)
+                    if local is not None:
+                        task_repo.set_notion_id(local["id"], pid)
+                        by_notion_id[pid] = local
+                    elif t_title.lower() in linked_titles:
+                        continue  # a second page of the same name: leave the first alone
+
+                if local is None:
+                    new_id = task_repo.add_task(
+                        title=t_title,
+                        task_date=task_date,
+                        notion_id=pid,
+                        notes=notes,
+                    )
+                    if is_done:
+                        task_repo.set_completed(new_id, True)
+                    changed = True
+                    continue
+
+                if local["id"] not in unsent_status and is_done != (local["completed_at"] is not None):
                     task_repo.set_completed(local["id"], is_done)
                     changed = True
-                if notes and notes != local.get("notes"):
+                if (
+                    local["id"] not in unsent_notes
+                    and notes
+                    and notes != local.get("notes")
+                    and not _is_truncated_copy(local.get("notes") or "", notes, len(parts))
+                ):
                     task_repo.save_task_notes(local["id"], notes)
                     changed = True
-            elif t_title.lower() in by_title:
-                matched = by_title[t_title.lower()]
-                if not matched.get("notion_id"):
-                    task_repo.set_notion_id(matched["id"], pid)
-                by_notion_id[pid] = matched
-                if is_done != (matched["completed_at"] is not None):
-                    task_repo.set_completed(matched["id"], is_done)
-                    changed = True
-                if notes and notes != matched.get("notes"):
-                    task_repo.save_task_notes(matched["id"], notes)
-                    changed = True
-            else:
-                new_id = task_repo.add_task(
-                    title=t_title,
-                    task_date=task_date,
-                    notion_id=pid,
-                    notes=notes,
-                )
-                if is_done:
-                    task_repo.set_completed(new_id, True)
-                changed = True
+            except Exception as exc:
+                log.warning(f"Skipped an unreadable Notion page: {type(exc).__name__}")
 
         return changed
+
+    def _query_all(self, path: str, body: dict) -> list:
+        """Return every result of a query, following Notion's pagination."""
+        pages: list = []
+        cursor = None
+        for _ in range(MAX_QUERY_PAGES):
+            res = self._api_request("POST", path, {**body, "start_cursor": cursor} if cursor else body)
+            results = res.get("results")
+            if not isinstance(results, list):
+                raise ValueError("Notion reply has no result list.")
+            pages.extend(results)
+            cursor = res.get("next_cursor")
+            if not res.get("has_more") or not cursor:
+                break
+        return pages
 
     def pull_tasks_for_date_async(
         self,
@@ -227,47 +324,68 @@ class NotionSyncService:
     ) -> str | None:
         if not self.is_configured:
             return None
+        try:
+            return self._create_task_page(task_id, title, task_date, task_repo, notes, completed)
+        except Exception as exc:
+            log.warning(f"Could not push task to Notion: {exc}")
+            return None
 
-        # If task already has a linked Notion page, return it immediately without creating duplicates
-        task = task_repo.get_task_by_id(task_id) if hasattr(task_repo, "get_task_by_id") else None
-        if task and task.get("notion_id"):
+    def _create_task_page(
+        self,
+        task_id: int,
+        title: str,
+        task_date: str,
+        task_repo: Any,
+        notes: str,
+        completed: bool,
+    ) -> str | None:
+        """Create the page for a local task once. Raise if Notion did not take it."""
+        task = task_repo.get_task_by_id(task_id)
+        if task is None:
+            return None  # deleted before it could be sent
+        if task.get("notion_id"):
             return task["notion_id"]
 
         props = {
-            "Task": {"title": [{"type": "text", "text": {"content": title[:2000]}}]},
+            "Task": {"title": _rich_text(title)},
             "Planned": {"date": {"start": task_date}},
             "Status": {"select": {"name": "Done" if completed else "To do"}},
         }
         if notes:
-            props["Notes"] = {"rich_text": [{"type": "text", "text": {"content": notes[:2000]}}]}
+            props["Notes"] = {"rich_text": _rich_text(notes)}
         if completed:
             props["Completed on"] = {"date": {"start": date.today().isoformat()}}
 
+        return self._post_page(task_id, props, task_repo)
+
+    def _post_page(self, task_id: int, props: dict, task_repo: Any) -> str:
         parent = {"data_source_id": self.tasks_ds, "type": "data_source_id"} if self.tasks_ds else {
             "database_id": self.tasks_db, "type": "database_id"
         }
-        body = {"parent": parent, "properties": props}
-
         try:
-            res = self._api_request("POST", "pages", body)
-            pid = res.get("id")
-            if pid:
-                task_repo.set_notion_id(task_id, pid)
-                return pid
-        except Exception as exc:
-            if self.tasks_db and "data_source" in str(parent):
-                try:
-                    body["parent"] = {"database_id": self.tasks_db, "type": "database_id"}
-                    res = self._api_request("POST", "pages", body)
-                    pid = res.get("id")
-                    if pid:
-                        task_repo.set_notion_id(task_id, pid)
-                        return pid
-                except Exception as inner:
-                    log.warning(f"Could not push task to Notion: {inner}")
-            else:
-                log.warning(f"Could not push task to Notion: {exc}")
-        return None
+            res = self._api_request("POST", "pages", {"parent": parent, "properties": props})
+        except urllib.error.HTTPError as exc:
+            # Retry with the other parent only when Notion surely created nothing.
+            if not (self.tasks_ds and self.tasks_db and exc.code in (400, 404)):
+                raise
+            parent = {"database_id": self.tasks_db, "type": "database_id"}
+            res = self._api_request("POST", "pages", {"parent": parent, "properties": props})
+        pid = res.get("id")
+        if not pid:
+            raise ValueError("Notion did not return a page id.")
+        task_repo.set_notion_id(task_id, pid)
+        if task_repo.get_task_by_id(task_id) is None:
+            # Deleted while the page was being created.
+            task_repo.queue_sync_action("delete_task", task_id, {"notion_id": pid})
+        return pid
+
+    def _flush_async(self, task_repo: Any) -> None:
+        """Send the queue in order. One lock, so nothing is sent twice."""
+        def worker():
+            with self._lock:
+                self.flush_pending_actions(task_repo)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def push_add_task_async(
         self,
@@ -282,21 +400,14 @@ class NotionSyncService:
         if task and task.get("notion_id"):
             return
 
-        # First queue offline action
-        action_id = task_repo.queue_sync_action("add_task", task_id, {
+        task_repo.queue_sync_action("add_task", task_id, {
             "task_id": task_id,
             "title": title,
             "task_date": task_date,
             "notes": notes,
             "completed": completed,
         })
-
-        def worker():
-            pid = self.push_add_task(task_id, title, task_date, task_repo, notes, completed)
-            if pid:
-                task_repo.remove_sync_action(action_id)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._flush_async(task_repo)
 
     def push_status(self, notion_id: str, completed: bool) -> None:
         if not self.is_configured or not notion_id:
@@ -318,32 +429,19 @@ class NotionSyncService:
         completed: bool,
         task_repo: Any,
     ) -> None:
-        action_id = task_repo.queue_sync_action("set_status", task_id, {
+        task_repo.queue_sync_action("set_status", task_id, {
             "task_id": task_id,
             "notion_id": notion_id,
             "completed": completed,
         })
-
-        def worker():
-            nid = notion_id
-            if not nid:
-                task = task_repo.get_task_by_id(task_id)
-                nid = task.get("notion_id") if task else None
-            if nid:
-                try:
-                    self.push_status(nid, completed)
-                    task_repo.remove_sync_action(action_id)
-                except Exception as exc:
-                    task_repo.record_sync_attempt(action_id, str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._flush_async(task_repo)
 
     def push_notes(self, notion_id: str, notes: str) -> None:
         if not self.is_configured or not notion_id:
             return
         body = {
             "properties": {
-                "Notes": {"rich_text": [{"type": "text", "text": {"content": notes[:2000]}}]} if notes else {"rich_text": []}
+                "Notes": {"rich_text": _rich_text(notes)}
             }
         }
         self._api_request("PATCH", f"pages/{notion_id}", body)
@@ -355,25 +453,12 @@ class NotionSyncService:
         notes: str,
         task_repo: Any,
     ) -> None:
-        action_id = task_repo.queue_sync_action("save_notes", task_id, {
+        task_repo.queue_sync_action("save_notes", task_id, {
             "task_id": task_id,
             "notion_id": notion_id,
             "notes": notes,
         })
-
-        def worker():
-            nid = notion_id
-            if not nid:
-                task = task_repo.get_task_by_id(task_id)
-                nid = task.get("notion_id") if task else None
-            if nid:
-                try:
-                    self.push_notes(nid, notes)
-                    task_repo.remove_sync_action(action_id)
-                except Exception as exc:
-                    task_repo.record_sync_attempt(action_id, str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._flush_async(task_repo)
 
     def push_delete(self, notion_id: str) -> None:
         if not self.is_configured or not notion_id:
@@ -389,18 +474,10 @@ class NotionSyncService:
     ) -> None:
         if not notion_id:
             return
-        action_id = task_repo.queue_sync_action("delete_task", task_id, {
+        task_repo.queue_sync_action("delete_task", task_id, {
             "notion_id": notion_id,
         })
-
-        def worker():
-            try:
-                self.push_delete(notion_id)
-                task_repo.remove_sync_action(action_id)
-            except Exception as exc:
-                task_repo.record_sync_attempt(action_id, str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._flush_async(task_repo)
 
     def push_carry_forward(
         self,
@@ -414,30 +491,34 @@ class NotionSyncService:
         if not self.is_configured:
             return
 
+        new_task = task_repo.get_task_by_id(new_task_id)
+        if new_task is None or new_task.get("notion_id"):
+            return  # deleted, or already sent
+
+        if not old_notion_id and new_task.get("carried_from_task_id"):
+            old_task = task_repo.get_task_by_id(new_task["carried_from_task_id"])
+            old_notion_id = old_task.get("notion_id") if old_task else None
+
         if old_notion_id:
             try:
                 self._api_request("PATCH", f"pages/{old_notion_id}", {
                     "properties": {"Status": {"select": {"name": "Not done"}}}
                 })
             except Exception as exc:
+                if not _is_rejected(exc):
+                    raise
                 log.warning(f"Could not mark carried task Not done in Notion: {exc}")
 
         props = {
-            "Task": {"title": [{"type": "text", "text": {"content": title[:2000]}}]},
+            "Task": {"title": _rich_text(title)},
             "Planned": {"date": {"start": target_date}},
             "Status": {"select": {"name": "To do"}},
             "Carried over": {"checkbox": True},
         }
         if notes:
-            props["Notes"] = {"rich_text": [{"type": "text", "text": {"content": notes[:2000]}}]}
+            props["Notes"] = {"rich_text": _rich_text(notes)}
 
-        parent = {"data_source_id": self.tasks_ds, "type": "data_source_id"} if self.tasks_ds else {
-            "database_id": self.tasks_db, "type": "database_id"
-        }
-        res = self._api_request("POST", "pages", {"parent": parent, "properties": props})
-        pid = res.get("id")
-        if pid:
-            task_repo.set_notion_id(new_task_id, pid)
+        self._post_page(new_task_id, props, task_repo)
 
     def push_carry_forward_async(
         self,
@@ -448,22 +529,14 @@ class NotionSyncService:
         task_repo: Any,
         notes: str = "",
     ) -> None:
-        action_id = task_repo.queue_sync_action("carry_forward", new_task_id, {
+        task_repo.queue_sync_action("carry_forward", new_task_id, {
             "old_notion_id": old_notion_id,
             "new_task_id": new_task_id,
             "title": title,
             "target_date": target_date,
             "notes": notes,
         })
-
-        def worker():
-            try:
-                self.push_carry_forward(old_notion_id, new_task_id, title, target_date, task_repo, notes)
-                task_repo.remove_sync_action(action_id)
-            except Exception as exc:
-                task_repo.record_sync_attempt(action_id, str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._flush_async(task_repo)
 
     # ------------------------------------------------------------------ OFFLINE FLUSH & RECONNECT
     def flush_pending_actions(self, task_repo: Any) -> int:
@@ -473,69 +546,66 @@ class NotionSyncService:
         if not self.is_online():
             return 0
 
-        pending = task_repo.get_pending_sync_actions()
-        if not pending:
-            return 0
-
         synced = 0
-        for item in pending:
-            action_id = item["id"]
-            action_type = item["action_type"]
-            payload = item.get("payload", {})
-            try:
-                if action_type == "add_task":
-                    pid = self.push_add_task(
-                        task_id=payload["task_id"],
-                        title=payload["title"],
-                        task_date=payload["task_date"],
-                        task_repo=task_repo,
-                        notes=payload.get("notes", ""),
-                        completed=payload.get("completed", False),
-                    )
-                    if pid:
-                        task_repo.remove_sync_action(action_id)
-                        synced += 1
-                elif action_type == "set_status":
-                    notion_id = payload.get("notion_id")
-                    if not notion_id and payload.get("task_id"):
-                        task = task_repo.get_task_by_id(payload["task_id"])
-                        notion_id = task.get("notion_id") if task else None
-                    if notion_id:
-                        self.push_status(notion_id, payload["completed"])
-                    task_repo.remove_sync_action(action_id)
-                    synced += 1
-                elif action_type == "save_notes":
-                    notion_id = payload.get("notion_id")
-                    if not notion_id and payload.get("task_id"):
-                        task = task_repo.get_task_by_id(payload["task_id"])
-                        notion_id = task.get("notion_id") if task else None
-                    if notion_id:
-                        self.push_notes(notion_id, payload["notes"])
-                    task_repo.remove_sync_action(action_id)
-                    synced += 1
-                elif action_type == "delete_task":
-                    notion_id = payload.get("notion_id")
-                    if notion_id:
-                        self.push_delete(notion_id)
-                    task_repo.remove_sync_action(action_id)
-                    synced += 1
-                elif action_type == "carry_forward":
-                    self.push_carry_forward(
-                        old_notion_id=payload.get("old_notion_id"),
-                        new_task_id=payload["new_task_id"],
-                        title=payload["title"],
-                        target_date=payload["target_date"],
-                        task_repo=task_repo,
-                        notes=payload.get("notes", ""),
-                    )
-                    task_repo.remove_sync_action(action_id)
-                    synced += 1
-            except Exception as exc:
-                task_repo.record_sync_attempt(action_id, str(exc))
-                log.warning(f"Failed to flush pending sync action #{action_id}: {exc}")
-                break
+        seen: set[int] = set()
+        blocked: set[int] = set()  # tasks whose earlier change Notion refused
+        while True:
+            # Read again each round: changes may be queued while we are sending.
+            pending = [a for a in task_repo.get_pending_sync_actions() if a["id"] not in seen]
+            if not pending:
+                return synced
+            for item in pending:
+                action_id = item["id"]
+                seen.add(action_id)
+                if item["task_id"] in blocked:
+                    continue
+                try:
+                    self._send_action(item, task_repo)
+                except Exception as exc:
+                    task_repo.record_sync_attempt(action_id, str(exc))
+                    log.warning(f"Failed to flush pending sync action #{action_id}: {exc}")
+                    if not _is_rejected(exc):
+                        return synced  # offline or server trouble: keep the order, retry later
+                    blocked.add(item["task_id"])
+                    continue
+                task_repo.remove_sync_action(action_id)
+                synced += 1
 
-        return synced
+    def _send_action(self, item: dict, task_repo: Any) -> None:
+        """Send one queued change. Raise if it must stay in the queue."""
+        action_type = item["action_type"]
+        payload = item.get("payload", {})
+        if action_type == "add_task":
+            self._create_task_page(
+                payload["task_id"],
+                payload["title"],
+                payload["task_date"],
+                task_repo,
+                payload.get("notes", ""),
+                payload.get("completed", False),
+            )
+        elif action_type in ("set_status", "save_notes"):
+            notion_id = payload.get("notion_id")
+            if not notion_id and payload.get("task_id"):
+                task = task_repo.get_task_by_id(payload["task_id"])
+                notion_id = task.get("notion_id") if task else None
+            if notion_id:
+                if action_type == "set_status":
+                    self.push_status(notion_id, payload["completed"])
+                else:
+                    self.push_notes(notion_id, payload["notes"])
+        elif action_type == "delete_task":
+            if payload.get("notion_id"):
+                self.push_delete(payload["notion_id"])
+        elif action_type == "carry_forward":
+            self.push_carry_forward(
+                old_notion_id=payload.get("old_notion_id"),
+                new_task_id=payload["new_task_id"],
+                title=payload["title"],
+                target_date=payload["target_date"],
+                task_repo=task_repo,
+                notes=payload.get("notes", ""),
+            )
 
     def sync_all(
         self,
@@ -557,8 +627,11 @@ class NotionSyncService:
 
                 changed = flushed > 0
                 for d_str in dates_to_pull:
-                    if self.pull_tasks_for_date(d_str, task_repo):
-                        changed = True
+                    try:
+                        if self.pull_tasks_for_date(d_str, task_repo):
+                            changed = True
+                    except Exception as exc:
+                        log.warning(f"Notion pull failed: {exc}")
 
                 if changed and on_change:
                     try:

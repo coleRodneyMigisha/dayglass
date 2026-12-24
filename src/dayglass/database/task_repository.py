@@ -157,6 +157,15 @@ class TaskRepository:
             connection.commit()
             return True
 
+    def unlink_notion_id(self, notion_id: str, keep_date: str) -> None:
+        """Detach a Notion page from copies of a task on other dates."""
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE tasks SET notion_id = NULL WHERE notion_id = ? AND task_date != ?",
+                (notion_id, keep_date),
+            )
+            connection.commit()
+
     def get_task_by_id(self, task_id: int) -> dict | None:
         """Retrieve a task by its primary database ID."""
         with self._connection() as connection:

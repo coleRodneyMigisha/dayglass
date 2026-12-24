@@ -197,6 +197,9 @@ class GlassNavigation(QFrame):
 class MainWindow(QWidget):
     """A compact, draggable daily-planner window."""
 
+    # Sync runs on plain threads; a signal is what reaches the window from there.
+    _remote_changed = Signal(str)
+
     def __init__(
         self,
         task_repository: TaskRepository | None = None,
@@ -204,6 +207,7 @@ class MainWindow(QWidget):
         notion_sync: NotionSyncService | None = None,
     ) -> None:
         super().__init__()
+        self._remote_changed.connect(self._on_remote_change)
 
         self._task_repository = task_repository or TaskRepository()
         self._today = datetime.now(ZoneInfo("Africa/Kampala")).date().isoformat()
@@ -237,9 +241,7 @@ class MainWindow(QWidget):
             self._notion_sync.start_network_monitor(
                 task_repo=self._task_repository,
                 get_current_date=lambda: self._today,
-                on_change=lambda: QTimer.singleShot(
-                    0, lambda: self._load_tasks_if_same_date(self._today)
-                ),
+                on_change=lambda: self._remote_changed.emit(self._today),
             )
 
         self._task_checkboxes: list[QCheckBox] = []
@@ -256,6 +258,8 @@ class MainWindow(QWidget):
         self._task_notes_buttons: dict[int, QPushButton] = {}
 
         self._item_notes_timers: dict[str, QTimer] = {}
+        self._unsaved_item_notes: set[str] = set()
+        self._saved_notes = ""
 
         self._wallpaper_watcher: WallpaperWatcher | None = None
 
@@ -561,6 +565,7 @@ class MainWindow(QWidget):
         self._notes_input.blockSignals(True)
         self._notes_input.setPlainText(content)
         self._notes_input.blockSignals(False)
+        self._saved_notes = self._notes_input.toPlainText()
 
     def _schedule_notes_save(self) -> None:
         """Save notes after the user pauses typing."""
@@ -584,6 +589,7 @@ class MainWindow(QWidget):
             )
             self._item_notes_timers[key] = timer
 
+        self._unsaved_item_notes.add(key)
         self._item_notes_timers[key].start()
 
     def _save_item_notes(
@@ -614,6 +620,7 @@ class MainWindow(QWidget):
                         notes_content,
                         self._task_repository,
                     )
+                self._unsaved_item_notes.discard(key)
         elif item_type == "subtask":
             field = self._subtask_note_inputs.get(item_id)
             if field is not None:
@@ -621,19 +628,22 @@ class MainWindow(QWidget):
                     item_id,
                     field.toPlainText(),
                 )
+                self._unsaved_item_notes.discard(key)
 
     def _flush_item_notes(self) -> None:
         """Persist pending task/subtask notes before their widgets change."""
-        for key in list(self._item_notes_timers):
+        # Only unsaved text: a stale field would overwrite a newer synced note.
+        for key in list(self._unsaved_item_notes):
             item_type, raw_id = key.split(":", 1)
             self._save_item_notes(item_type, int(raw_id))
 
     def _save_notes(self) -> None:
         """Persist the current scratchpad contents."""
-        self._notes_repository.save_notes(
-            self._today,
-            self._notes_input.toPlainText(),
-        )
+        content = self._notes_input.toPlainText()
+        if content == self._saved_notes:
+            return  # nothing typed: do not overwrite another window's newer text
+        self._notes_repository.save_notes(self._today, content)
+        self._saved_notes = content
 
     def _toggle_focus_timer(self) -> None:
         if self._focus_timer.isActive():
@@ -753,8 +763,31 @@ class MainWindow(QWidget):
             self._notion_sync.sync_all(
                 self._task_repository,
                 current_date=target_date,
-                on_change=lambda: QTimer.singleShot(0, lambda: self._load_tasks_if_same_date(target_date)),
+                on_change=lambda: self._remote_changed.emit(target_date),
             )
+
+    def _on_remote_change(self, target_date: str) -> None:
+        """Show what a sync changed without interrupting typing."""
+        if self._today != target_date:
+            return
+        focused = QApplication.focusWidget()
+        if isinstance(focused, (QPlainTextEdit, QLineEdit)) and any(
+            panel.isAncestorOf(focused)
+            for panel in [*self._task_notes_panels.values(), *self._subtask_containers.values()]
+        ):
+            QTimer.singleShot(2000, lambda: self._on_remote_change(target_date))
+            return
+        open_notes = [i for i, p in self._task_notes_panels.items() if not p.isHidden()]
+        open_subtasks = [i for i, p in self._subtask_containers.items() if not p.isHidden()]
+        self._load_tasks_if_same_date(target_date)
+        for task_id in open_notes:
+            if task_id in self._task_notes_panels:
+                self._toggle_item_notes(
+                    self._task_notes_panels[task_id], self._task_notes_buttons[task_id], task_id
+                )
+        for task_id in open_subtasks:
+            if task_id in self._subtask_containers:
+                self._toggle_subtasks(task_id)
 
     def _load_tasks_if_same_date(self, target_date: str) -> None:
         if self._today == target_date:
@@ -816,7 +849,7 @@ class MainWindow(QWidget):
             task_row_layout.setContentsMargins(8, 4, 8, 4)
             task_row_layout.setSpacing(6)
 
-            checkbox = QCheckBox(task["title"])
+            checkbox = QCheckBox(task["title"].replace("&", "&&"))
             checkbox.setChecked(task["completed_at"] is not None)
 
             actions_layout = QHBoxLayout()
@@ -1020,7 +1053,7 @@ class MainWindow(QWidget):
             self._weekly_layout.addWidget(label)
         for goal in goals:
             row = QHBoxLayout()
-            check = QCheckBox(goal["title"])
+            check = QCheckBox(goal["title"].replace("&", "&&"))
             check.setChecked(goal["completed_at"] is not None)
             check.toggled.connect(lambda value, goal_id=goal["id"]: self._set_weekly_goal(goal_id, value))
             progress = QLabel(f'{goal["completed_tasks"] or 0}/{goal["task_count"]} actions' if goal["task_count"] else "No supporting actions")
@@ -1070,7 +1103,7 @@ class MainWindow(QWidget):
         selected = self._weekly_repository.goal_ids_for_task(task_id)
         boxes = {}
         for goal in goals:
-            box = QCheckBox(goal["title"])
+            box = QCheckBox(goal["title"].replace("&", "&&"))
             box.setChecked(goal["id"] in selected)
             boxes[goal["id"]] = box
             layout.addWidget(box)
@@ -1131,7 +1164,7 @@ class MainWindow(QWidget):
 
         for subtask in subtasks:
             subtask_id = subtask["id"]
-            checkbox = QCheckBox(subtask["title"])
+            checkbox = QCheckBox(subtask["title"].replace("&", "&&"))
             checkbox.setChecked(subtask["completed_at"] is not None)
 
             panel_layout.insertWidget(
@@ -1285,6 +1318,7 @@ class MainWindow(QWidget):
         )
 
         for key in timer_keys:
+            self._unsaved_item_notes.discard(key)
             timer = self._item_notes_timers.pop(key, None)
             if timer is not None:
                 timer.stop()
