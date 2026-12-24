@@ -625,10 +625,10 @@ class NotionSyncService:
                 payload.get("completed", False),
             )
         elif action_type in ("set_status", "save_notes"):
-            notion_id = payload.get("notion_id")
-            if not notion_id and payload.get("task_id"):
-                task = task_repo.get_task_by_id(payload["task_id"])
-                notion_id = task.get("notion_id") if task else None
+            task = task_repo.get_task_by_id(payload.get("task_id") or item["task_id"])
+            if task is None:
+                return  # deleted since: a late change would bring its page back
+            notion_id = payload.get("notion_id") or task.get("notion_id")
             if notion_id:
                 if action_type == "set_status":
                     self.push_status(notion_id, payload["completed"])

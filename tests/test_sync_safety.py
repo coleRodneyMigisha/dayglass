@@ -458,3 +458,16 @@ def test_deleting_the_old_copy_of_a_moved_page_keeps_the_page(app, repo, monkeyp
     assert notion.live() == ["p1"]  # the unmoved one is still dropped
     assert repo.get_pending_sync_actions() == [] and repo.get_task_by_id(stays) is None
     window.close()
+
+
+def test_a_queued_change_does_not_revive_a_task_deleted_elsewhere(repo):
+    notion = FakeNotion()
+    task_id = _linked(repo, notion)
+    notion.fail = lambda *_: urllib.error.URLError("offline")
+    notion.push_status_async(task_id, "p1", False, repo)
+    _settle()
+    notion.fail = None
+    notion.pages["p1"]["properties"]["Status"]["select"]["name"] = "Dropped"  # by the task viewer,
+    repo.delete_task(task_id)  # which removes the local row too
+    notion.flush_pending_actions(repo)
+    assert notion.live() == [] and repo.get_pending_sync_actions() == []
