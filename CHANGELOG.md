@@ -21,6 +21,15 @@ This file records verified features, fixes, and notable changes to Dayglass.
 
 ### Fixed
 
+- Notion sync no longer creates duplicate pages, cuts long notes to 2,000
+  characters, or overwrites a newer note with old text; unsent local changes
+  now win over Notion's older copy, and one refused change no longer blocks
+  the rest.
+- The window refreshes after a background sync.
+- Unsaved notes are written on logout or Ctrl+C, a second window no longer
+  overwrites the scratchpad, and an unusable wallpaper no longer stops start-up.
+- The installer cleans up after an interruption, handles spaces in paths,
+  leaves `.env` files behind, and does not write through symlinks.
 - Injected task repositories share their database path with notes and
   weekly objective persistence.
 - Task rows no longer add duplicate controls.

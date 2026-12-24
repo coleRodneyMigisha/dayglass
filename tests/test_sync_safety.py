@@ -386,3 +386,46 @@ def test_deleting_an_already_deleted_page_leaves_the_queue_empty(repo):
     repo.queue_sync_action("delete_task", 1, {"notion_id": "gone"})
     notion.flush_pending_actions(repo)
     assert repo.get_pending_sync_actions() == []
+
+
+@pytest.mark.parametrize("action", ["flush", "pull"])
+def test_two_app_processes_do_not_duplicate(repo, action):
+    """Login autostart and a launch from the menu share one database."""
+    import subprocess
+    import sys
+
+    posts = repo.database_path.with_suffix(".posts")
+    if action == "flush":
+        task_id = repo.add_task("once", DAY)
+        repo.queue_sync_action("add_task", task_id, {"task_id": task_id, "title": "once", "task_date": DAY})
+    child = f"""
+import time
+from dayglass.database.task_repository import TaskRepository
+from dayglass.services.notion_sync import NotionSyncService
+
+service = NotionSyncService({{"token": "ntn_test", "tasks_data_source_id": "ds"}})
+service.is_online = lambda: True
+
+def api(method, path, payload=None):
+    time.sleep(0.8)
+    if path.endswith("query"):
+        title = [{{"plain_text": "From the phone"}}]
+        return {{"results": [{{"id": "p1", "properties": {{"Task": {{"title": title}}}}}}]}}
+    with open({str(posts)!r}, "a") as log:
+        log.write("POST ")
+    return {{"id": "created"}}
+
+service._api_request = api
+repo = TaskRepository({str(repo.database_path)!r})
+if {action!r} == "flush":
+    service.flush_pending_actions(repo)
+else:
+    service.pull_tasks_for_date({DAY!r}, repo)
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    processes = [subprocess.Popen([sys.executable, "-c", child], env=env) for _ in range(2)]
+    assert [process.wait(20) for process in processes] == [0, 0]
+    if action == "flush":
+        assert posts.read_text().split() == ["POST"]
+    else:
+        assert [t["title"] for t in repo.get_tasks_for_date(DAY)] == ["From the phone"]

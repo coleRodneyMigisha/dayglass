@@ -1,6 +1,7 @@
 """Bidirectional synchronization between Dayglass and Notion Personal HQ with offline queueing."""
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -142,6 +144,14 @@ def load_notion_config() -> dict[str, str]:
     }
 
 
+@contextmanager
+def _one_process(task_repo: Any):
+    """Let only one Dayglass process at a time send or apply changes."""
+    with open(f"{task_repo.database_path}.sync-lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 class NotionSyncService:
     """Handles synchronization between Dayglass SQLite and Notion Tasks with offline support."""
 
@@ -185,7 +195,10 @@ class NotionSyncService:
         """Fetch tasks from Notion for a specific date and sync them to Dayglass SQLite."""
         if not self.is_configured:
             return False
+        with _one_process(task_repo):
+            return self._pull(task_date, task_repo)
 
+    def _pull(self, task_date: str, task_repo: Any) -> bool:
         filter_body = {
             "filter": {
                 "and": [
@@ -547,7 +560,10 @@ class NotionSyncService:
             return 0
         if check_online and not self.is_online():
             return 0
+        with _one_process(task_repo):
+            return self._drain(task_repo)
 
+    def _drain(self, task_repo: Any) -> int:
         synced = 0
         seen: set[int] = set()
         blocked: set = set()  # task ids, or (task id, kind), Notion refused
