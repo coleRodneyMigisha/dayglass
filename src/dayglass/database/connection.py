@@ -31,6 +31,10 @@ def get_connection(
 
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    if not path.exists():
+        # A new database holds private notes: readable by its owner only.
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")

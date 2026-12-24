@@ -12,19 +12,22 @@ desktop_file="$applications_dir/dayglass.desktop"
 autostart_file="$config_home/autostart/dayglass.desktop"
 icon_file="$icon_dir/dayglass.svg"
 
-if [[ -e "$app_dir" ]]; then
+if [[ -e "$app_dir" || -L "$app_dir" ]]; then
     echo "Dayglass is already installed at $app_dir; uninstall it first (data is preserved)." >&2
     exit 1
 fi
-if [[ -e "$desktop_file" || -e "$autostart_file" || -e "$icon_file" || -e "$bin_dir/dayglass" ]]; then
+# -L too: writing through a dangling symlink would create a file somewhere else.
+for target in "$desktop_file" "$autostart_file" "$icon_file" "$bin_dir/dayglass"; do
+    [[ -e "$target" || -L "$target" ]] || continue
     echo "A Dayglass launcher, icon, or command already exists; refusing to overwrite it." >&2
     exit 1
-fi
+done
 mkdir -p "$app_dir" "$bin_dir" "$applications_dir" "$icon_dir" "$(dirname "$autostart_file")"
 app_created=1
 cleanup_failed_install() {
     status=$?
-    if [[ $status -ne 0 && ${app_created:-0} -eq 1 ]]; then
+    # An interrupted script can report status 0, so go by app_created alone.
+    if [[ ${app_created:-0} -eq 1 ]]; then
         rm -r -- "$app_dir"
         rm -f -- "$desktop_file" "$autostart_file" "$icon_file" "$bin_dir/dayglass"
     fi
@@ -32,11 +35,12 @@ cleanup_failed_install() {
     exit "$status"
 }
 trap cleanup_failed_install EXIT
+trap 'exit 130' INT TERM HUP
 tar -C "$repo_dir" \
     --exclude=.git --exclude=.venv --exclude=venv --exclude=.idea \
     --exclude=.pytest_cache --exclude=__pycache__ --exclude='*.pyc' \
     --exclude='*.sqlite3' --exclude='*.sqlite' --exclude='*.db' \
-    --exclude=tests -cf - . | tar -C "$app_dir" -xf -
+    --exclude=tests --exclude=.env --exclude='.env.*' -cf - . | tar -C "$app_dir" -xf -
 python3 -m venv "$app_dir/venv"
 "$app_dir/venv/bin/python" -m pip install "$app_dir"
 install -m 0644 "$app_dir/assets/dayglass.svg" "$icon_file"
@@ -45,7 +49,7 @@ cat > "$desktop_file" <<EOF
 Type=Application
 Name=Dayglass
 Comment=Daily planning and weekly objectives
-Exec=$app_dir/venv/bin/dayglass
+Exec="$app_dir/venv/bin/dayglass"
 Icon=dayglass
 Terminal=false
 Categories=Office;
@@ -56,7 +60,7 @@ cat > "$autostart_file" <<EOF
 Type=Application
 Name=Dayglass
 Comment=Start the Dayglass planner when you sign in
-Exec=$app_dir/venv/bin/dayglass
+Exec="$app_dir/venv/bin/dayglass"
 TryExec=$app_dir/venv/bin/dayglass
 Icon=dayglass
 Terminal=false

@@ -23,6 +23,10 @@ def extract_dominant_color(
     """
 
     try:
+        # A FIFO or device would block for ever.
+        if not Path(image_path).is_file():
+            return fallback
+
         with Image.open(image_path) as original:
             original.thumbnail(SAMPLE_SIZE)
             image = original.convert("RGB")
@@ -46,5 +50,11 @@ def extract_dominant_color(
 
             return f"#{red:02x}{green:02x}{blue:02x}"
 
-    except (OSError, ValueError):
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        MemoryError,
+        Image.DecompressionBombError,
+    ):
         return fallback

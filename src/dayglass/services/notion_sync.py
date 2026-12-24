@@ -153,6 +153,7 @@ class NotionSyncService:
         self.notion_version = self.config.get("notion_version", "2026-03-11")
         self._lock = threading.Lock()
         self._monitor_running = False
+        self._refused: set[int] = set()  # queue ids Notion rejected this session
 
     @property
     def is_configured(self) -> bool:
@@ -383,7 +384,8 @@ class NotionSyncService:
         """Send the queue in order. One lock, so nothing is sent twice."""
         def worker():
             with self._lock:
-                self.flush_pending_actions(task_repo)
+                # Just send: a proxy can make the direct connectivity probe fail.
+                self.flush_pending_actions(task_repo, check_online=False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -539,16 +541,16 @@ class NotionSyncService:
         self._flush_async(task_repo)
 
     # ------------------------------------------------------------------ OFFLINE FLUSH & RECONNECT
-    def flush_pending_actions(self, task_repo: Any) -> int:
+    def flush_pending_actions(self, task_repo: Any, check_online: bool = True) -> int:
         """Process and push all queued offline changes to Notion."""
         if not self.is_configured:
             return 0
-        if not self.is_online():
+        if check_online and not self.is_online():
             return 0
 
         synced = 0
         seen: set[int] = set()
-        blocked: set[int] = set()  # tasks whose earlier change Notion refused
+        blocked: set = set()  # task ids, or (task id, kind), Notion refused
         while True:
             # Read again each round: changes may be queued while we are sending.
             pending = [a for a in task_repo.get_pending_sync_actions() if a["id"] not in seen]
@@ -557,7 +559,14 @@ class NotionSyncService:
             for item in pending:
                 action_id = item["id"]
                 seen.add(action_id)
-                if item["task_id"] in blocked:
+                kind = item["action_type"]
+                # Without its page nothing else of a task can be sent; otherwise
+                # only the same kind of change has to wait its turn.
+                block = item["task_id"] if kind in ("add_task", "carry_forward") else (item["task_id"], kind)
+                if item["task_id"] in blocked or block in blocked:
+                    continue
+                if action_id in self._refused:
+                    blocked.add(block)  # kept for the next start, not hammered now
                     continue
                 try:
                     self._send_action(item, task_repo)
@@ -566,7 +575,8 @@ class NotionSyncService:
                     log.warning(f"Failed to flush pending sync action #{action_id}: {exc}")
                     if not _is_rejected(exc):
                         return synced  # offline or server trouble: keep the order, retry later
-                    blocked.add(item["task_id"])
+                    self._refused.add(action_id)
+                    blocked.add(block)
                     continue
                 task_repo.remove_sync_action(action_id)
                 synced += 1
@@ -596,7 +606,11 @@ class NotionSyncService:
                     self.push_notes(notion_id, payload["notes"])
         elif action_type == "delete_task":
             if payload.get("notion_id"):
-                self.push_delete(payload["notion_id"])
+                try:
+                    self.push_delete(payload["notion_id"])
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:  # already gone is what was asked for
+                        raise
         elif action_type == "carry_forward":
             self.push_carry_forward(
                 old_notion_id=payload.get("old_notion_id"),

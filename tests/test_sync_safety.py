@@ -348,3 +348,41 @@ def test_ampersand_in_a_title_is_not_a_shortcut(app, repo):
     window._add_task_from_input()
     assert window._task_checkboxes[0].shortcut().isEmpty()
     window.close()
+
+
+def test_a_push_does_not_depend_on_the_direct_connectivity_probe(repo):
+    notion = FakeNotion()
+    notion.is_online = lambda: False  # as behind an HTTP proxy
+    task_id = repo.add_task("new", DAY)
+    notion.push_add_task_async(task_id, "new", DAY, repo)
+    _settle()
+    assert len(notion.pages) == 1
+
+
+def test_repeated_saves_keep_one_queued_copy(repo):
+    task_id = repo.add_task("typing", DAY)
+    service = NotionSyncService(config={})
+    for length in range(1, 30):
+        service.push_notes_async(task_id, None, "x" * length, repo)
+    queued = repo.get_pending_sync_actions()
+    assert [a["payload"]["notes"] for a in queued] == ["x" * 29]
+
+
+def test_a_refused_change_is_not_resent_every_few_seconds(repo):
+    notion = FakeNotion()
+    task_id = repo.add_task("bad", DAY, notion_id="gone")
+    repo.queue_sync_action("set_status", task_id, {"task_id": task_id, "notion_id": "gone", "completed": True})
+    calls = []
+    real = notion._api_request
+    notion._api_request = lambda *args: (calls.append(args), real(*args))[1]
+    for _ in range(5):
+        notion.flush_pending_actions(repo)
+    assert len(calls) == 1
+    assert len(repo.get_pending_sync_actions()) == 1
+
+
+def test_deleting_an_already_deleted_page_leaves_the_queue_empty(repo):
+    notion = FakeNotion()
+    repo.queue_sync_action("delete_task", 1, {"notion_id": "gone"})
+    notion.flush_pending_actions(repo)
+    assert repo.get_pending_sync_actions() == []

@@ -193,6 +193,12 @@ class TaskRepository:
         """Record an offline action to be synced with Notion when connected."""
         import json
         with self._connection() as connection:
+            if action_type in ("set_status", "save_notes"):
+                # Only the newest value matters; keeping every one grows without limit.
+                connection.execute(
+                    "DELETE FROM pending_sync_actions WHERE task_id = ? AND action_type = ?",
+                    (task_id, action_type),
+                )
             cursor = connection.execute(
                 """
                 INSERT INTO pending_sync_actions (action_type, task_id, payload)
