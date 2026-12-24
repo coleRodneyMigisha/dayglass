@@ -174,6 +174,9 @@ class NotionSyncService:
 
     def _api_request(self, method: str, path: str, payload: dict | None = None) -> dict:
         url = f"https://api.notion.com/v1/{path.lstrip('/')}"
+        if not self.token.isprintable():
+            # http.client would quote the whole header, token included, in its error.
+            raise ValueError("The Notion token contains a line break or control character.")
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Notion-Version": self.notion_version,

@@ -429,3 +429,10 @@ else:
         assert posts.read_text().split() == ["POST"]
     else:
         assert [t["title"] for t in repo.get_tasks_for_date(DAY)] == ["From the phone"]
+
+
+def test_a_malformed_token_is_not_written_to_the_queue(repo):
+    service = NotionSyncService({"token": "ntn_private\nx", "tasks_data_source_id": "ds"})
+    repo.queue_sync_action("delete_task", 1, {"notion_id": "p1"})
+    service.flush_pending_actions(repo, check_online=False)
+    assert "ntn_private" not in repo.get_pending_sync_actions()[0]["last_error"]
